@@ -1,4 +1,4 @@
-import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, mkdirSync, readFileSync, renameSync, statSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
 import type { FailureReason } from "./classifier.ts";
 
@@ -135,6 +135,7 @@ export class FallbackStore {
 	readonly configPath: string;
 	readonly legacyPath: string;
 	config: FallbackConfig;
+	private lastMtimeMs = 0;
 
 	constructor(agentDir: string) {
 		this.configPath = join(agentDir, CONFIG_FILENAME);
@@ -142,21 +143,27 @@ export class FallbackStore {
 		this.config = this.load();
 	}
 
-	load(): FallbackConfig {
-		if (existsSync(this.configPath)) {
-			try {
-				const raw = JSON.parse(readFileSync(this.configPath, "utf8")) as Partial<FallbackConfig>;
-				const providers: Record<string, ProviderFallbackConfig> = {};
-				if (raw.providers && typeof raw.providers === "object") {
-					for (const [providerId, entry] of Object.entries(raw.providers)) {
-						providers[providerId] = normalizeProviderConfig(entry);
-					}
+	private readDiskConfig(): FallbackConfig | undefined {
+		if (!existsSync(this.configPath)) return undefined;
+		try {
+			const stat = statSync(this.configPath);
+			const raw = JSON.parse(readFileSync(this.configPath, "utf8")) as Partial<FallbackConfig>;
+			const providers: Record<string, ProviderFallbackConfig> = {};
+			if (raw.providers && typeof raw.providers === "object") {
+				for (const [providerId, entry] of Object.entries(raw.providers)) {
+					providers[providerId] = normalizeProviderConfig(entry);
 				}
-				return { version: 1, providers };
-			} catch {
-				return emptyConfig();
 			}
+			this.lastMtimeMs = stat.mtimeMs;
+			return { version: 1, providers };
+		} catch {
+			return undefined;
 		}
+	}
+
+	load(): FallbackConfig {
+		const disk = this.readDiskConfig();
+		if (disk) return disk;
 
 		if (existsSync(this.legacyPath)) {
 			try {
@@ -173,17 +180,70 @@ export class FallbackStore {
 		return emptyConfig();
 	}
 
+	/**
+	 * Reload config from disk if another Pi session/process updated `fallback-account.json`.
+	 * Returns `true` if a newer version was loaded.
+	 */
+	syncFromDisk(): boolean {
+		if (!existsSync(this.configPath)) return false;
+		try {
+			const stat = statSync(this.configPath);
+			if (stat.mtimeMs <= this.lastMtimeMs) return false;
+			const disk = this.readDiskConfig();
+			if (!disk) return false;
+			this.config = disk;
+			return true;
+		} catch {
+			return false;
+		}
+	}
+
 	provider(providerId: string): ProviderFallbackConfig {
 		return (this.config.providers[providerId] ??= emptyProviderConfig());
 	}
 
-	save(): void {
+	save(options?: { skipMerge?: boolean }): void {
 		const dir = dirname(this.configPath);
 		if (!existsSync(dir)) mkdirSync(dir, { recursive: true });
+
+		// Merge newer cooldowns from concurrent Pi processes before writing, unless explicitly resetting.
+		if (!options?.skipMerge && existsSync(this.configPath)) {
+			try {
+				const stat = statSync(this.configPath);
+				if (stat.mtimeMs > this.lastMtimeMs) {
+					const disk = this.readDiskConfig();
+					if (disk) {
+						const now = Date.now();
+						for (const [providerId, diskProvider] of Object.entries(disk.providers)) {
+							const local = this.config.providers[providerId];
+							if (!local) {
+								this.config.providers[providerId] = diskProvider;
+								continue;
+							}
+							for (const [accName, diskHealth] of Object.entries(diskProvider.health)) {
+								if (diskHealth.cooldownUntil <= now) continue;
+								const localHealth = local.health[accName];
+								if (!localHealth || diskHealth.cooldownUntil > localHealth.cooldownUntil) {
+									local.health[accName] = diskHealth;
+								}
+							}
+						}
+					}
+				}
+			} catch {
+				// Best-effort merge; proceed with atomic write.
+			}
+		}
+
 		const tempPath = `${this.configPath}.${process.pid}.tmp`;
 		writeFileSync(tempPath, `${JSON.stringify(this.config, null, 2)}\n`, { mode: 0o600 });
 		chmodSync(tempPath, 0o600);
 		renameSync(tempPath, this.configPath);
 		chmodSync(this.configPath, 0o600);
+		try {
+			this.lastMtimeMs = statSync(this.configPath).mtimeMs;
+		} catch {
+			this.lastMtimeMs = Date.now();
+		}
 	}
 }

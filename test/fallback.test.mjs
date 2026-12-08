@@ -10,7 +10,9 @@ import {
 	isAccountInCooldown,
 	markAccountHealthy,
 	pickNextFallbackAccount,
+	pruneExpiredHealth,
 	recordAccountFailure,
+	STALE_BACKOFF_DECAY_MS,
 	syncProviderAccounts,
 } from "../src/router.ts";
 import { emptyProviderConfig, FallbackStore } from "../src/store.ts";
@@ -162,6 +164,7 @@ function createHarness(initialAccounts = ["acc1", "acc2", "acc3"]) {
 	const notifications = [];
 	const activations = [];
 	const sentMessages = [];
+	const statuses = [];
 
 	let activeSelection = initialAccounts[0];
 	const sessionEntries = [
@@ -184,6 +187,9 @@ function createHarness(initialAccounts = ["acc1", "acc2", "acc3"]) {
 		ui: {
 			notify(msg, level) {
 				notifications.push({ msg, level });
+			},
+			setStatus(key, value) {
+				statuses.push({ key, value });
 			},
 		},
 	};
@@ -270,6 +276,7 @@ function createHarness(initialAccounts = ["acc1", "acc2", "acc3"]) {
 		notifications,
 		activations,
 		sentMessages,
+		statuses,
 		ctx,
 		manualSwitch,
 		getActive: () => activeSelection,
@@ -421,6 +428,102 @@ test("e2e: before_agent_start cooldown switch aborted by pi-accounts auto-retrie
 		await h.hooks.get("agent_settled")({ aborted: true }, h.ctx);
 		assert.equal(h.sentMessages.length, 1, "should auto-retry after self-switch abort");
 		assert.equal(h.sentMessages[0].options?.triggerTurn, true);
+	} finally {
+		h.cleanup();
+	}
+});
+
+test("pruneExpiredHealth decays stale failure counters after 1h post-cooldown while keeping active ones", () => {
+	const cfg = emptyProviderConfig();
+	const now = 10_000_000;
+	cfg.health.active = { cooldownUntil: now + 60_000, consecutiveFailures: 2 };
+	cfg.health.recentlyExpired = { cooldownUntil: now - 5 * 60_000, consecutiveFailures: 2 };
+	cfg.health.stale = { cooldownUntil: now - STALE_BACKOFF_DECAY_MS - 1_000, consecutiveFailures: 4 };
+
+	const changed = pruneExpiredHealth(cfg, now);
+	assert.equal(changed, true);
+	assert.ok(cfg.health.active, "active cooldown must remain");
+	assert.ok(cfg.health.recentlyExpired, "recently expired cooldown within 1h remains for backoff continuity");
+	assert.equal(cfg.health.stale, undefined, "stale health entry should be pruned");
+});
+
+test("FallbackStore syncFromDisk and save merge cooldowns across concurrent Pi sessions", async () => {
+	const dir = mkdtempSync(join(tmpdir(), "fallback-sync-test-"));
+	try {
+		const storeA = new FallbackStore(dir);
+		const storeB = new FallbackStore(dir);
+
+		// Session A saves cooldown for acc1
+		storeA.provider("openai-codex").enabled = true;
+		storeA.provider("openai-codex").health.acc1 = {
+			cooldownUntil: Date.now() + 120_000,
+			consecutiveFailures: 1,
+			lastReason: "rate_limit",
+		};
+		storeA.save();
+
+		// Ensure filesystem mtime ticks forward
+		await new Promise((r) => setTimeout(r, 15));
+
+		// Session B saves cooldown for acc2 without having synced yet -> should merge acc1 from disk!
+		storeB.provider("openai-codex").enabled = true;
+		storeB.provider("openai-codex").health.acc2 = {
+			cooldownUntil: Date.now() + 180_000,
+			consecutiveFailures: 1,
+			lastReason: "overload",
+		};
+		storeB.save();
+
+		// Ensure filesystem mtime ticks forward
+		await new Promise((r) => setTimeout(r, 15));
+
+		// Session A reloads from disk -> sees BOTH acc1 and acc2 cooldowns
+		assert.equal(storeA.syncFromDisk(), true);
+		assert.ok(storeA.provider("openai-codex").health.acc1, "acc1 cooldown preserved via merge");
+		assert.ok(storeA.provider("openai-codex").health.acc2, "acc2 cooldown synced from session B");
+	} finally {
+		rmSync(dir, { recursive: true, force: true });
+	}
+});
+
+test("e2e: /fallback-account next switches to next healthy account", async () => {
+	const h = createHarness(["acc1", "acc2", "acc3"]);
+	try {
+		const cmd = h.commands.get("fallback-account");
+		await cmd.handler("on", h.ctx);
+		await cmd.handler("next", h.ctx);
+		assert.equal(h.getActive(), "acc2");
+		await cmd.handler("next", h.ctx);
+		assert.equal(h.getActive(), "acc3");
+	} finally {
+		h.cleanup();
+	}
+});
+
+test("e2e: status bar shows cooldown ratio and before_agent_start warns when all accounts are in cooldown", async () => {
+	const h = createHarness(["acc1", "acc2"]);
+	try {
+		const cfg = h.store.provider("openai-codex");
+		cfg.enabled = true;
+		cfg.order = ["acc1", "acc2", "default"];
+		cfg.disabledAccounts = ["default"];
+		cfg.health.acc1 = { cooldownUntil: Date.now() + 120_000, consecutiveFailures: 1, lastReason: "rate_limit" };
+		cfg.health.acc2 = { cooldownUntil: Date.now() + 240_000, consecutiveFailures: 1, lastReason: "rate_limit" };
+		h.store.save();
+
+		await h.hooks.get("before_agent_start")({ messageType: "user" }, h.ctx);
+		const lastStatus = h.statuses[h.statuses.length - 1];
+		assert.equal(lastStatus?.key, "fallback-account");
+		assert.match(String(lastStatus?.value), /^fb: 0\/2 \(/);
+
+		assert.ok(
+			h.notifications.some((n) => n.level === "warning" && n.msg.includes("all eligible accounts are currently in cooldown")),
+			"should warn user when all accounts are in cooldown",
+		);
+
+		// Reset clears cooldowns and clears status bar
+		await h.commands.get("fallback-account").handler("reset", h.ctx);
+		assert.equal(h.statuses[h.statuses.length - 1]?.value, undefined);
 	} finally {
 		h.cleanup();
 	}

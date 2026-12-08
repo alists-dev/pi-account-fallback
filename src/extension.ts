@@ -16,8 +16,10 @@ import {
 	isAccountInCooldown,
 	markAccountHealthy,
 	pickNextFallbackAccount,
+	pruneExpiredHealth,
 	recordAccountFailure,
 	remainingCooldownMs,
+	soonestCooldownMs,
 	syncProviderAccounts,
 	type PendingFallback,
 } from "./router.ts";
@@ -36,12 +38,14 @@ type SessionRuntime = {
 };
 
 const MAX_AUTO_RETRIES_PER_PROMPT = 5;
+const STATUS_KEY = "fallback-account";
 
 function usage(): string {
 	return [
 		"/fallback-account status                  — show fallback status, active order, and cooldowns",
 		"/fallback-account on|off                  — enable or disable automatic fallback for current provider",
 		"/fallback-account auto-retry on|off       — automatically retry the failed prompt on the new account",
+		"/fallback-account next                    — immediately switch to the next healthy account in order",
 		"/fallback-account order <a1> <a2> ...     — set fallback priority order (can include 'default')",
 		"/fallback-account enable <name|pattern>   — re-enable an account or remove an exclude pattern (e.g. exp-*)",
 		"/fallback-account disable <name|pattern>  — exclude an account or wildcard pattern (e.g. exp-*, default)",
@@ -176,9 +180,50 @@ export function registerFallbackAccount(pi: ExtensionAPI, store: FallbackStore):
 		return true;
 	}
 
+	function updateStatusBar(ctx: ExtensionContext, providerId = ctx.model?.provider): void {
+		const setStatus = (ctx.ui as { setStatus?: (key: string, value: string | undefined) => void }).setStatus;
+		if (typeof setStatus !== "function") return;
+		try {
+			if (!providerId) {
+				setStatus(STATUS_KEY, undefined);
+				return;
+			}
+			const cfg = store.config.providers[providerId];
+			if (!cfg || !cfg.enabled) {
+				setStatus(STATUS_KEY, undefined);
+				return;
+			}
+			const now = Date.now();
+			const eligible = cfg.order.filter((name) => !isAccountExcluded(cfg, name));
+			if (eligible.length === 0) {
+				setStatus(STATUS_KEY, undefined);
+				return;
+			}
+			const readyCount = eligible.filter((name) => !isAccountInCooldown(cfg, name, now)).length;
+			if (readyCount === eligible.length) {
+				// All accounts healthy — keep footer clean.
+				setStatus(STATUS_KEY, undefined);
+				return;
+			}
+			if (readyCount === 0) {
+				const soonest = soonestCooldownMs(cfg, now);
+				const hint = soonest ? ` (${formatDuration(soonest)})` : "";
+				setStatus(STATUS_KEY, `fb: 0/${eligible.length}${hint}`);
+				return;
+			}
+			setStatus(STATUS_KEY, `fb: ${readyCount}/${eligible.length}`);
+		} catch {
+			// Ignore stale UI context errors.
+		}
+	}
+
 	async function switchAwayFromCooldownIfIdle(ctx: ExtensionContext, providerId: string, modelId?: string): Promise<void> {
 		if (process.env.PI_ACCOUNT !== undefined) return;
+		store.syncFromDisk();
 		const providerCfg = store.provider(providerId);
+		const pruned = pruneExpiredHealth(providerCfg);
+		if (pruned) store.save();
+		updateStatusBar(ctx, providerId);
 		if (!providerCfg.enabled) return;
 
 		const rt = runtimeFor(ctx.sessionManager);
@@ -202,6 +247,7 @@ export function registerFallbackAccount(pi: ExtensionAPI, store: FallbackStore):
 				);
 			}
 		}
+		updateStatusBar(ctx, providerId);
 	}
 
 	async function applyPendingFallbackIfNeeded(
@@ -263,6 +309,7 @@ export function registerFallbackAccount(pi: ExtensionAPI, store: FallbackStore):
 		classify: (consecutiveFailures: number) => FailureClassification | undefined,
 	): Promise<void> {
 		if (process.env.PI_ACCOUNT !== undefined) return;
+		store.syncFromDisk();
 		const providerCfg = store.provider(providerId);
 		if (!providerCfg.enabled) return;
 
@@ -270,7 +317,9 @@ export function registerFallbackAccount(pi: ExtensionAPI, store: FallbackStore):
 		if (!topo || topo.accounts.length === 0) return;
 
 		const activeAccount = resolveCurrentAccount(ctx, providerId, topo);
-		const synced = syncProviderAccounts(providerCfg, availableAccountNames(topo), activeAccount);
+		const synced =
+			syncProviderAccounts(providerCfg, availableAccountNames(topo), activeAccount) ||
+			pruneExpiredHealth(providerCfg);
 
 		const rt = runtimeFor(ctx.sessionManager);
 		rt.manualSwitchProviders.delete(providerId);
@@ -278,23 +327,22 @@ export function registerFallbackAccount(pi: ExtensionAPI, store: FallbackStore):
 		const recorded = recordAccountFailure(providerCfg, activeAccount, classify);
 		if (!recorded.applied) {
 			if (recorded.upgraded || synced) store.save();
+			updateStatusBar(ctx, providerId);
 			return;
 		}
 		if (!recorded.classification) {
 			if (synced) store.save();
+			updateStatusBar(ctx, providerId);
 			return;
 		}
 		const classification = recorded.classification;
 
 		store.save();
+		updateStatusBar(ctx, providerId);
 
 		const replacement = pickNextFallbackAccount(providerCfg, activeAccount);
 		if (!replacement) {
-			const soonest = providerCfg.order
-				.filter((name) => !isAccountExcluded(providerCfg, name))
-				.map((name) => remainingCooldownMs(providerCfg, name))
-				.filter((ms) => ms > 0)
-				.sort((a, b) => a - b)[0];
+			const soonest = soonestCooldownMs(providerCfg);
 			const waitHint = soonest ? ` Soonest cooldown clears in ${formatDuration(soonest)}.` : "";
 			ctx.ui.notify(
 				`Fallback ${providerId}: "${activeAccount}" hit ${classification.label}, and all other accounts are in cooldown or excluded.${waitHint}`,
@@ -353,6 +401,7 @@ export function registerFallbackAccount(pi: ExtensionAPI, store: FallbackStore):
 		const modelId = ctx.model?.id;
 		if (!providerId || !modelId) return;
 
+		store.syncFromDisk();
 		const rt = runtimeFor(ctx.sessionManager);
 		rt.abortedBySelfSwitch.delete(providerId);
 		if ((event as { messageType?: string }).messageType === "user") {
@@ -360,6 +409,9 @@ export function registerFallbackAccount(pi: ExtensionAPI, store: FallbackStore):
 		}
 
 		const providerCfg = store.provider(providerId);
+		const pruned = pruneExpiredHealth(providerCfg);
+		if (pruned) store.save();
+		updateStatusBar(ctx, providerId);
 		if (!providerCfg.enabled) return;
 
 		const topo = await providerTopology(providerId).catch(() => undefined);
@@ -374,13 +426,15 @@ export function registerFallbackAccount(pi: ExtensionAPI, store: FallbackStore):
 			rt.manualSwitchProviders.delete(providerId);
 			rt.pendingFallbacks.delete(providerId);
 			if (activeAccount && markAccountHealthy(providerCfg, activeAccount)) {
-				store.save();
+				store.save({ skipMerge: true });
 			}
+			updateStatusBar(ctx, providerId);
 			return;
 		}
 
 		if (await applyPendingFallbackIfNeeded(ctx, providerId, modelId, { signal: ctx.signal })) {
 			rt.abortedBySelfSwitch.add(providerId);
+			updateStatusBar(ctx, providerId);
 			return;
 		}
 
@@ -402,7 +456,15 @@ export function registerFallbackAccount(pi: ExtensionAPI, store: FallbackStore):
 					`Fallback ${providerId}: "${activeAccount}" is still in cooldown (${formatDuration(remaining)}); using "${activated}".`,
 					"info",
 				);
+			} else {
+				const soonest = soonestCooldownMs(providerCfg);
+				const hint = soonest ? ` Soonest clears in ${formatDuration(soonest)}.` : "";
+				ctx.ui.notify(
+					`Fallback ${providerId}: all eligible accounts are currently in cooldown.${hint} Use /fallback-account reset or /accounts to override.`,
+					"warning",
+				);
 			}
+			updateStatusBar(ctx, providerId);
 		}
 	});
 
@@ -417,7 +479,8 @@ export function registerFallbackAccount(pi: ExtensionAPI, store: FallbackStore):
 			const topo = await providerTopology(providerId).catch(() => undefined);
 			const activeAccount = resolveCurrentAccount(ctx, providerId, topo);
 			if (activeAccount && markAccountHealthy(providerCfg, activeAccount)) {
-				store.save();
+				store.save({ skipMerge: true });
+				updateStatusBar(ctx, providerId);
 			}
 			return;
 		}
@@ -447,7 +510,8 @@ export function registerFallbackAccount(pi: ExtensionAPI, store: FallbackStore):
 			const topo = await providerTopology(providerId).catch(() => undefined);
 			const activeAccount = resolveCurrentAccount(ctx, providerId, topo);
 			if (activeAccount && markAccountHealthy(providerCfg, activeAccount)) {
-				store.save();
+				store.save({ skipMerge: true });
+				updateStatusBar(ctx, providerId);
 			}
 		}
 	});
@@ -473,11 +537,13 @@ export function registerFallbackAccount(pi: ExtensionAPI, store: FallbackStore):
 			const activeAccount = resolveCurrentAccount(ctx, providerId, topo);
 			triggerAutoRetryIfAllowed(ctx, providerId, activeAccount);
 		}
+		updateStatusBar(ctx, providerId);
 	});
 
 	pi.registerCommand("fallback-account", {
 		description: "Configure automatic account fallback for overload, rate limits, and quota exhaustion",
 		handler: async (args, ctx) => {
+			store.syncFromDisk();
 			const tokens = args.trim().split(/\s+/).filter(Boolean);
 			const command = tokens[0]?.toLowerCase() ?? "status";
 			const rest = tokens.slice(1);
@@ -515,7 +581,7 @@ export function registerFallbackAccount(pi: ExtensionAPI, store: FallbackStore):
 			const providerCfg = store.provider(providerId);
 			const activeAccount = resolveCurrentAccount(ctx, providerId, topo);
 			const availableNames = availableAccountNames(topo);
-			if (syncProviderAccounts(providerCfg, availableNames, activeAccount)) {
+			if (syncProviderAccounts(providerCfg, availableNames, activeAccount) || pruneExpiredHealth(providerCfg)) {
 				store.save();
 			}
 
@@ -559,6 +625,35 @@ export function registerFallbackAccount(pi: ExtensionAPI, store: FallbackStore):
 				return;
 			}
 
+			if (command === "next") {
+				if (process.env.PI_ACCOUNT !== undefined) {
+					ctx.ui.notify("PI_ACCOUNT is set; unset it and restart Pi before switching accounts.", "warning");
+					return;
+				}
+				const target = pickNextFallbackAccount(providerCfg, activeAccount);
+				if (!target) {
+					const soonest = soonestCooldownMs(providerCfg);
+					const hint = soonest ? ` Soonest cooldown clears in ${formatDuration(soonest)}.` : "";
+					ctx.ui.notify(`No other healthy account available for ${providerId}.${hint}`, "warning");
+					return;
+				}
+				const { account: activated, lastError } = await activateNextHealthy(
+					ctx,
+					providerId,
+					ctx.model?.id,
+					activeAccount,
+					target,
+				);
+				if (!activated) {
+					ctx.ui.notify(`Failed to switch to next account${lastError ? ` (${lastError})` : ""}.`, "error");
+					return;
+				}
+				runtimeFor(ctx.sessionManager).manualSwitchProviders.delete(providerId);
+				updateStatusBar(ctx, providerId);
+				ctx.ui.notify(`Switched ${providerId} from "${activeAccount}" to "${activated}".`, "info");
+				return;
+			}
+
 			if (command === "on" || command === "off") {
 				const eligibleCount = providerCfg.order.filter((name) => !isAccountExcluded(providerCfg, name)).length;
 				if (command === "on" && eligibleCount < 2) {
@@ -569,6 +664,7 @@ export function registerFallbackAccount(pi: ExtensionAPI, store: FallbackStore):
 				}
 				providerCfg.enabled = command === "on";
 				store.save();
+				updateStatusBar(ctx, providerId);
 				const activeOrder = providerCfg.order.filter((name) => !isAccountExcluded(providerCfg, name));
 				ctx.ui.notify(
 					providerCfg.enabled
@@ -649,11 +745,13 @@ export function registerFallbackAccount(pi: ExtensionAPI, store: FallbackStore):
 						return;
 					}
 					markAccountHealthy(providerCfg, target);
-					store.save();
+					store.save({ skipMerge: true });
+					updateStatusBar(ctx, providerId);
 					ctx.ui.notify(`Reset cooldown for "${target}" (${providerId}).`, "info");
 				} else {
 					providerCfg.health = {};
-					store.save();
+					store.save({ skipMerge: true });
+					updateStatusBar(ctx, providerId);
 					ctx.ui.notify(`Reset all cooldowns for ${providerId}.`, "info");
 				}
 				return;

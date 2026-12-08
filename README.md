@@ -19,6 +19,10 @@ Companion extension for [`@narumitw/pi-accounts`](https://www.npmjs.com/package/
 - **First-class `default` login & wildcard exclusions**:
   - Includes Pi's built-in `default` login as a fallback candidate (orderable or excludable via `disable default`).
   - Supports wildcard exclude patterns such as `/fallback-account disable exp-*` to automatically skip expired/retired accounts.
+- **Multi-window sync & automatic backoff decay**:
+  - Reloads and merges `~/.pi/agent/fallback-account.json` across concurrent Pi sessions so cooldowns are shared in real time without overwriting each other.
+  - Automatically decays stale failure counters 1 hour after cooldown expiry.
+  - Shows a compact status bar indicator (`fb: 3/4` or `fb: 0/4 (12m)`) only while accounts are in cooldown.
 - **Zero runtime npm dependencies**: Runs directly in Pi's TypeScript runtime using only Node.js built-ins and `pi-accounts` in-process v1 protocols (`accounts:topology:v1`, `accounts:activation:v1`, `accounts:selection-committed:v1`).
 
 ## Prerequisites & Dependencies
@@ -78,6 +82,7 @@ After installing or updating, run `/reload` inside Pi (or restart Pi).
 | `/fallback-account status` | Show fallback status, active account, effective order, exclude patterns, and cooldowns |
 | `/fallback-account on \| off` | Enable or disable automatic fallback for the current model's provider |
 | `/fallback-account auto-retry on \| off` | Enable or disable automatic retry after switching to a fallback account (default: `on`) |
+| `/fallback-account next` | Immediately switch to the next healthy account in priority order |
 | `/fallback-account order <a1> <a2> ...` | Set custom fallback priority order (may include `default` for Pi's built-in login) |
 | `/fallback-account enable <name \| pattern>` | Re-enable a disabled account or remove a wildcard exclude pattern (e.g. `exp-*`) |
 | `/fallback-account disable <name \| pattern>` | Exclude an account or wildcard pattern (e.g. `exp-*`, `default`) while preserving order |

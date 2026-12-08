@@ -14,6 +14,47 @@ export type PendingFallback = {
 const DUPLICATE_FAILURE_WINDOW_MS = 3_000;
 
 /**
+ * Decay stale failure counters 1 hour after cooldown has expired so old incidents
+ * do not keep accounts stuck at high backoff levels.
+ */
+export const STALE_BACKOFF_DECAY_MS = 60 * 60_000;
+
+/**
+ * Prune health entries whose cooldown expired at least `decayMs` ago.
+ * Returns `true` if any entry was removed.
+ */
+export function pruneExpiredHealth(
+	config: ProviderFallbackConfig,
+	now = Date.now(),
+	decayMs = STALE_BACKOFF_DECAY_MS,
+): boolean {
+	let changed = false;
+	for (const [name, health] of Object.entries(config.health)) {
+		if (health.cooldownUntil <= now && now - health.cooldownUntil >= decayMs) {
+			delete config.health[name];
+			changed = true;
+		}
+	}
+	return changed;
+}
+
+/**
+ * Return the shortest remaining cooldown (in ms) among eligible (non-excluded) accounts,
+ * or `undefined` if none are in cooldown.
+ */
+export function soonestCooldownMs(config: ProviderFallbackConfig, now = Date.now()): number | undefined {
+	let soonest: number | undefined;
+	for (const name of config.order) {
+		if (isAccountExcluded(config, name)) continue;
+		const rem = remainingCooldownMs(config, name, now);
+		if (rem > 0 && (soonest === undefined || rem < soonest)) {
+			soonest = rem;
+		}
+	}
+	return soonest;
+}
+
+/**
  * Synchronize `config.order`, `disabledAccounts`, and `health` against the current
  * account list reported by `pi-accounts`.
  * - Removes deleted accounts.

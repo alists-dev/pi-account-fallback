@@ -1,0 +1,37 @@
+{
+  "name": "pi-account-fallback",
+  "version": "1.0.0",
+  "description": "Automatic account fallback for @narumitw/pi-accounts on overload, rate limit, or quota exhaustion without conflicting with manual /accounts switches",
+  "type": "module",
+  "license": "MIT",
+  "keywords": [
+    "pi-package",
+    "pi-extension",
+    "pi-accounts",
+    "fallback",
+    "rate-limit",
+    "overload"
+  ],
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/alists-dev/pi-account-fallback.git"
+  },
+  "pi": {
+    "extensions": [
+      "./index.ts"
+    ]
+  },
+  "files": [
+    "index.ts",
+    "src",
+    "test",
+    "README.md"
+  ],
+  "scripts": {
+    "test": "node --experimental-strip-types --test test/fallback.test.mjs"
+  },
+  "peerDependencies": {
+    "@earendil-works/pi-coding-agent": "*",
+    "@narumitw/pi-accounts": "*"
+  }
+}

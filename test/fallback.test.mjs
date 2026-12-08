@@ -387,3 +387,41 @@ test("e2e: user abort (Escape) switches account without auto-retrying", async ()
 		h.cleanup();
 	}
 });
+
+test("e2e: session_start proactively switches away from cooled-down account while idle", async () => {
+	const h = createHarness(["acc1", "acc2"]);
+	try {
+		const cfg = h.store.provider("openai-codex");
+		cfg.enabled = true;
+		cfg.order = ["acc1", "acc2", "default"];
+		cfg.health.acc1 = { cooldownUntil: Date.now() + 60_000, consecutiveFailures: 1, lastReason: "rate_limit" };
+		h.store.save();
+
+		h.hooks.get("session_start")({}, h.ctx);
+		await new Promise((r) => setTimeout(r, 20));
+		assert.equal(h.getActive(), "acc2", "should switch to acc2 on session_start while idle");
+		assert.deepEqual(h.activations, ["acc2"]);
+	} finally {
+		h.cleanup();
+	}
+});
+
+test("e2e: before_agent_start cooldown switch aborted by pi-accounts auto-retries on agent_settled", async () => {
+	const h = createHarness(["acc1", "acc2"]);
+	try {
+		const cfg = h.store.provider("openai-codex");
+		cfg.enabled = true;
+		cfg.order = ["acc1", "acc2", "default"];
+		cfg.health.acc1 = { cooldownUntil: Date.now() + 60_000, consecutiveFailures: 1, lastReason: "rate_limit" };
+		h.store.save();
+
+		// Switching during before_agent_start triggers pi-accounts ctx.abort() -> agent_settled({ aborted: true })
+		await h.hooks.get("before_agent_start")({ messageType: "user" }, h.ctx);
+		assert.equal(h.getActive(), "acc2");
+		await h.hooks.get("agent_settled")({ aborted: true }, h.ctx);
+		assert.equal(h.sentMessages.length, 1, "should auto-retry after self-switch abort");
+		assert.equal(h.sentMessages[0].options?.triggerTurn, true);
+	} finally {
+		h.cleanup();
+	}
+});

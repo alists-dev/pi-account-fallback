@@ -31,6 +31,8 @@ type SessionRuntime = {
 	internalActivations: Map<string, number>;
 	/** Count of automatic retries triggered for the current user prompt (per provider). */
 	autoRetriesThisPrompt: Map<string, number>;
+	/** Set when we switch accounts during before_agent_start (pi-accounts may abort the run to clear continuation). */
+	abortedBySelfSwitch: Set<string>;
 };
 
 const MAX_AUTO_RETRIES_PER_PROMPT = 5;
@@ -63,6 +65,7 @@ export function registerFallbackAccount(pi: ExtensionAPI, store: FallbackStore):
 				manualSwitchProviders: new Set(),
 				internalActivations: new Map(),
 				autoRetriesThisPrompt: new Map(),
+				abortedBySelfSwitch: new Set(),
 			};
 			sessions.set(session, state);
 		}
@@ -147,6 +150,60 @@ export function registerFallbackAccount(pi: ExtensionAPI, store: FallbackStore):
 		return { lastError };
 	}
 
+	function triggerAutoRetryIfAllowed(
+		ctx: ExtensionContext,
+		providerId: string,
+		activatedAccount: string,
+	): boolean {
+		const providerCfg = store.provider(providerId);
+		if (!providerCfg.autoRetry) return false;
+		const rt = runtimeFor(ctx.sessionManager);
+		const eligibleCount = providerCfg.order.filter((name) => !isAccountExcluded(providerCfg, name)).length;
+		const maxRetries = Math.min(Math.max(1, eligibleCount - 1), MAX_AUTO_RETRIES_PER_PROMPT);
+		const used = rt.autoRetriesThisPrompt.get(providerId) ?? 0;
+		if (used >= maxRetries) return false;
+		rt.autoRetriesThisPrompt.set(providerId, used + 1);
+		ctx.ui.notify(`Fallback ${providerId}: switched to "${activatedAccount}". Retrying automatically...`, "info");
+		pi.sendMessage(
+			{
+				customType: "fallback-account-retry",
+				content:
+					"The previous attempt was interrupted due to an account cooldown, rate limit, overload, or quota limit and was automatically switched to a fallback account. Please answer the user's previous message directly.",
+				display: false,
+			},
+			{ triggerTurn: true },
+		);
+		return true;
+	}
+
+	async function switchAwayFromCooldownIfIdle(ctx: ExtensionContext, providerId: string, modelId?: string): Promise<void> {
+		if (process.env.PI_ACCOUNT !== undefined) return;
+		const providerCfg = store.provider(providerId);
+		if (!providerCfg.enabled) return;
+
+		const rt = runtimeFor(ctx.sessionManager);
+		if (rt.manualSwitchProviders.has(providerId)) return;
+
+		const topo = await providerTopology(providerId).catch(() => undefined);
+		if (!topo || topo.accounts.length === 0) return;
+
+		const activeAccount = resolveCurrentAccount(ctx, providerId, topo);
+		if (syncProviderAccounts(providerCfg, availableAccountNames(topo), activeAccount)) {
+			store.save();
+		}
+
+		if (activeAccount && isAccountInCooldown(providerCfg, activeAccount)) {
+			const remaining = remainingCooldownMs(providerCfg, activeAccount);
+			const { account: activated } = await activateNextHealthy(ctx, providerId, modelId, activeAccount);
+			if (activated) {
+				ctx.ui.notify(
+					`Fallback ${providerId}: "${activeAccount}" is still in cooldown (${formatDuration(remaining)}); using "${activated}".`,
+					"info",
+				);
+			}
+		}
+	}
+
 	async function applyPendingFallbackIfNeeded(
 		ctx: ExtensionContext,
 		providerId: string,
@@ -193,23 +250,8 @@ export function registerFallbackAccount(pi: ExtensionAPI, store: FallbackStore):
 			return false;
 		}
 
-		if (options?.triggerAutoRetry && providerCfg.autoRetry) {
-			const eligibleCount = providerCfg.order.filter((name) => !isAccountExcluded(providerCfg, name)).length;
-			const maxRetries = Math.min(Math.max(1, eligibleCount - 1), MAX_AUTO_RETRIES_PER_PROMPT);
-			const used = rt.autoRetriesThisPrompt.get(providerId) ?? 0;
-			if (used < maxRetries) {
-				rt.autoRetriesThisPrompt.set(providerId, used + 1);
-				ctx.ui.notify(`Fallback ${providerId}: switched to "${activated}". Retrying automatically...`, "info");
-				pi.sendMessage(
-					{
-						customType: "fallback-account-retry",
-						content:
-							"The previous attempt failed due to an account rate limit, overload, or quota limit and was automatically switched to a fallback account. Please answer the user's previous message directly.",
-						display: false,
-					},
-					{ triggerTurn: true },
-				);
-			}
+		if (options?.triggerAutoRetry) {
+			triggerAutoRetryIfAllowed(ctx, providerId, activated);
 		}
 
 		return true;
@@ -286,6 +328,25 @@ export function registerFallbackAccount(pi: ExtensionAPI, store: FallbackStore):
 		rt.manualSwitchProviders.add(event.providerId);
 	});
 
+	// Proactively switch away from a cooled-down account while Pi is idle (avoids pi-accounts aborting the first run).
+	pi.on("session_start", (_event, ctx) => {
+		const providerId = ctx.model?.provider;
+		const modelId = ctx.model?.id;
+		if (!providerId) return;
+		queueMicrotask(() => {
+			void switchAwayFromCooldownIfIdle(ctx, providerId, modelId);
+		});
+	});
+
+	pi.on("model_select", async (event, ctx) => {
+		const model = (event as { model?: { provider?: string; id?: string } }).model;
+		const providerId = model?.provider ?? ctx.model?.provider;
+		const modelId = model?.id ?? ctx.model?.id;
+		if (!providerId) return;
+		if (typeof ctx.isIdle === "function" && !ctx.isIdle()) return;
+		await switchAwayFromCooldownIfIdle(ctx, providerId, modelId);
+	});
+
 	pi.on("before_agent_start", async (event, ctx) => {
 		if (process.env.PI_ACCOUNT !== undefined) return;
 		const providerId = ctx.model?.provider;
@@ -293,6 +354,7 @@ export function registerFallbackAccount(pi: ExtensionAPI, store: FallbackStore):
 		if (!providerId || !modelId) return;
 
 		const rt = runtimeFor(ctx.sessionManager);
+		rt.abortedBySelfSwitch.delete(providerId);
 		if ((event as { messageType?: string }).messageType === "user") {
 			rt.autoRetriesThisPrompt.delete(providerId);
 		}
@@ -317,7 +379,10 @@ export function registerFallbackAccount(pi: ExtensionAPI, store: FallbackStore):
 			return;
 		}
 
-		if (await applyPendingFallbackIfNeeded(ctx, providerId, modelId, { signal: ctx.signal })) return;
+		if (await applyPendingFallbackIfNeeded(ctx, providerId, modelId, { signal: ctx.signal })) {
+			rt.abortedBySelfSwitch.add(providerId);
+			return;
+		}
 
 		if (activeAccount && isAccountInCooldown(providerCfg, activeAccount)) {
 			const remaining = remainingCooldownMs(providerCfg, activeAccount);
@@ -330,6 +395,9 @@ export function registerFallbackAccount(pi: ExtensionAPI, store: FallbackStore):
 				ctx.signal,
 			);
 			if (activated) {
+				// pi-accounts may abort this run to clear continuation state from the previous account;
+				// mark it so agent_settled automatically retries on the newly activated account.
+				rt.abortedBySelfSwitch.add(providerId);
 				ctx.ui.notify(
 					`Fallback ${providerId}: "${activeAccount}" is still in cooldown (${formatDuration(remaining)}); using "${activated}".`,
 					"info",
@@ -391,9 +459,20 @@ export function registerFallbackAccount(pi: ExtensionAPI, store: FallbackStore):
 		const modelId = ctx.model?.id;
 		if (!providerId) return;
 		const aborted = Boolean((event as { aborted?: boolean }).aborted);
-		await applyPendingFallbackIfNeeded(ctx, providerId, modelId, {
+		const rt = runtimeFor(ctx.sessionManager);
+		const wasSelfSwitchAbort = rt.abortedBySelfSwitch.delete(providerId);
+
+		const switched = await applyPendingFallbackIfNeeded(ctx, providerId, modelId, {
 			triggerAutoRetry: !aborted,
 		});
+
+		// If pi-accounts aborted the run solely because we switched away from a cooled-down account
+		// during before_agent_start, automatically retry on the newly activated account.
+		if (!switched && aborted && wasSelfSwitchAbort) {
+			const topo = await providerTopology(providerId).catch(() => undefined);
+			const activeAccount = resolveCurrentAccount(ctx, providerId, topo);
+			triggerAutoRetryIfAllowed(ctx, providerId, activeAccount);
+		}
 	});
 
 	pi.registerCommand("fallback-account", {
